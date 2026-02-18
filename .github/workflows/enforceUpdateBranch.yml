@@ -1,0 +1,73 @@
+name: Enforce Base Branch
+run-name: check if PR is based on latest base branch
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+on:
+  pull_request:
+    branches: [develop, uat, main]
+    types: [opened, synchronize, reopened]
+
+jobs:
+  enforce-latest-base-branch:
+    name: Enforce Latest Base Branch commit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.head_ref }}
+          fetch-depth: 0
+      - name: Fetch base branch (${{ github.base_ref }})
+        run: git fetch origin ${{ github.base_ref }}
+      - name: Check if PR branch is based on latest base branch
+        id: check
+        run: |
+          BASE_BRANCH="${{ github.base_ref }}"
+          BASE=$(git merge-base HEAD origin/$BASE_BRANCH | xargs)
+          TARGET=$(git rev-parse origin/$BASE_BRANCH | xargs)
+          echo "BASE: [$BASE]"
+          echo "TARGET: [$TARGET]"
+          echo "BASE_BRANCH: [$BASE_BRANCH]"
+          if [ "$BASE" != "$TARGET" ]; then
+            echo "not_latest=true" >> $GITHUB_OUTPUT
+            echo "::warning::PR is NOT based on the latest $BASE_BRANCH branch."
+          else
+            echo "not_latest=false" >> $GITHUB_OUTPUT
+            echo "PR is based on the latest $BASE_BRANCH branch."
+          fi
+      - name: Add comment if not based on latest base branch
+        if: steps.check.outputs.not_latest == 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          issue-number: ${{ github.event.pull_request.number }}
+          body: |
+            ⚠️ Uh-oh! Looks like this PR isn't based on the latest `${{ github.base_ref }}` branch.
+            🕵️‍♂️ This PR appears to have taken a mystical journey from an ancient commit, bypassing the sacred `${{ github.base_ref }}` branch entirely.
+            🚫 Sadly, we can't merge this time-traveling masterpiece.
+            🔄 Please remember to create your branch from the most recent `${{ github.base_ref }}`, not from some dusty old feature branch.
+            💬 Pro tip:
+             ``` 
+             git checkout ${{ github.base_ref }}
+             git pull
+             git checkout -b AIE-<jira-number>/your-new-feature
+             git merge origin/${{ github.base_ref }}
+             git push -u origin AIE-<jira-number>/your-new-feature
+            ```
+            💀 This PR will now be humanely... terminated.
+            🙃 See you in the next episode of Branching Gone Wrong.
+          edit-mode: replace
+      - name: Close PR
+        if: steps.check.outputs.not_latest == 'true'
+        uses: peter-evans/close-pull@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fail the workflow if not based on latest base branch
+        if: steps.check.outputs.not_latest == 'true'
+        run: exit 1

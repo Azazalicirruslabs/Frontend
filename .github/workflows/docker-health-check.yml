@@ -1,0 +1,66 @@
+name: Docker Health Check
+permissions:
+  contents: read
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: 'Docker image name'
+        required: true
+        type: string
+      dockerfile:
+        description: 'Path to Dockerfile'
+        required: true
+        type: string
+      container-name:
+        description: 'Name for the running container'
+        required: true
+        type: string
+      health-url:
+        description: 'Health check URL'
+        required: true
+        type: string
+      sleep-time:
+        description: 'Time to wait before health check (in seconds)'
+        required: false
+        default: 6
+        type: number
+
+jobs:
+  docker-health-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      #   - name: Free up disk space on runner
+      #     run: |
+      #       echo "=== Disk space before cleanup ==="
+      #       df -h
+      #       echo "=== Removing unnecessary packages ==="
+      #       sudo rm -rf /usr/share/dotnet
+      #       sudo rm -rf /usr/local/lib/android
+      #       sudo rm -rf /opt/ghc
+      #       sudo rm -rf /opt/hostedtoolcache/CodeQL
+      #       sudo rm -rf /usr/local/share/boost
+      #       sudo rm -rf /usr/share/swift
+      #       sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+      #       echo "=== Cleaning Docker ==="
+      #       sudo docker system prune -af --volumes
+      #       echo "=== Cleaning APT cache ==="
+      #       sudo apt-get clean
+      #       sudo apt-get autoremove -y
+      #       echo "=== Disk space after cleanup ==="
+      #       df -h
+      - name: Build Docker image
+        run: |
+          docker build -t ${{ inputs.image-name }} -f ${{ inputs.dockerfile }} .
+
+      - name: Run and health-check container
+        run: |
+          docker run -d --name ${{ inputs.container-name }} ${{ inputs.image-name }}
+          sleep ${{ inputs.sleep-time }}
+          docker exec ${{ inputs.container-name }} curl -f ${{ inputs.health-url }} || (echo "Health check failed" && exit 1)
+          docker stop ${{ inputs.container-name }}
+          docker rm ${{ inputs.container-name }}
+          docker rmi -f ${{ inputs.image-name }}

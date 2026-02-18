@@ -1,0 +1,130 @@
+name: Deploy FrontEnd service to GCP
+
+on:
+  # push:
+  #     branches: [develop]
+  #     # branches: [AIE-242/*]
+  #     paths:
+  #         - 'src/**'
+  #         - 'public/**'
+  # pull_request:
+  #     branches: [develop]
+  #     paths:
+  #         - 'src/**'
+  #         - 'public/**'
+  #         - '.github/workflows/gcp-DeployFrontEnd.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Select deployment environment (dev or prd)'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - prd
+      sha:
+        description: 'Git SHA for Rollback (leave empty for new deployment)'
+        required: false
+        type: string
+
+env:
+  GCP_PROJECT_ID: '${{ vars.GCP_PROJECT_ID }}' # Set as repository variable
+  GCP_REGION: '${{ vars.GCP_REGION }}' # Set as repository variable
+  SERVICE_NAME: '${{ vars.SERVICE_NAME }}' # Set as repository variable
+  REPO_NAME: '${{ vars.REPO_NAME }}' # Set as repository variable
+  WORKLOAD_IDENTITY_PROVIDER: '${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}'
+  SERVICE_ACCOUNT: '${{ secrets.SERVICE_ACCOUNT }}'
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && inputs.sha == ''
+    environment: ${{ github.ref == 'refs/heads/main' && 'prod' || github.ref == 'refs/heads/uat' && 'uat' || 'dev-gcp' }}
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Get short SHA
+        id: short-sha
+        run: echo "sha=$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: 'google-github-actions/auth@v3'
+        with:
+          project_id: '${{ env.GCP_PROJECT_ID }}'
+          workload_identity_provider: '${{ env.WORKLOAD_IDENTITY_PROVIDER }}'
+          service_account: '${{ env.SERVICE_ACCOUNT }}'
+
+      - name: Set up Cloud SDK
+        uses: 'google-github-actions/setup-gcloud@v3'
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.GCP_REGION }}-docker.pkg.dev
+
+      - name: Build and Push Docker Image
+        id: build-and-push
+        run: |
+          IMAGE_URL="${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.REPO_NAME }}/${{ env.SERVICE_NAME }}-${{ github.ref == 'refs/heads/main' && 'prd' || 'dev' }}:${{ steps.short-sha.outputs.sha }}"
+          docker build -t $IMAGE_URL .
+          docker push $IMAGE_URL
+          echo "IMAGE_URL=$IMAGE_URL" >> $GITHUB_OUTPUT
+        working-directory: ${{ github.workspace }}
+
+      - name: Deploy new revision without traffic
+        id: deploy-no-traffic
+        uses: 'google-github-actions/deploy-cloudrun@v3'
+        with:
+          service: ${{ env.SERVICE_NAME }}-${{ github.ref == 'refs/heads/main' && 'prd' || 'dev' }} # Use different service names for different environments
+          region: ${{ env.GCP_REGION }}
+          image: ${{ steps.build-and-push.outputs.IMAGE_URL }}
+          revision_traffic: 'LATEST=100'
+          labels: |-
+            project=raia
+          flags: |-
+            --port=80
+            --max-instances=5
+            --min-instances=0
+            --liveness-probe=timeoutSeconds=240,httpGet.path=/,initialDelaySeconds=0,periodSeconds=240,failureThreshold=1,httpGet.port=80
+            --allow-unauthenticated
+            --revision-suffix=${{ steps.short-sha.outputs.sha }}
+            --service-account=${{ env.SERVICE_ACCOUNT }}
+
+  roll-back:
+    name: Roll Back (if needed)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.environment != '' && inputs.sha != ''
+    environment: ${{ inputs.environment }}-gcp
+
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: 'google-github-actions/auth@v3'
+        with:
+          project_id: '${{ env.GCP_PROJECT_ID }}'
+          workload_identity_provider: '${{ env.WORKLOAD_IDENTITY_PROVIDER }}'
+          service_account: '${{ env.SERVICE_ACCOUNT }}'
+
+      - name: convert to short sha
+        id: short-sha
+        run: echo "sha=$(echo ${{ inputs.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
+
+      - name: Set up Cloud SDK
+        uses: 'google-github-actions/setup-gcloud@v3'
+
+      - name: Roll back to previous revision
+        run: |-
+          gcloud run services update-traffic ${{ env.SERVICE_NAME }}-${{ inputs.environment }} --to-revisions=${{ env.SERVICE_NAME }}-${{ inputs.environment }}-${{ steps.short-sha.outputs.sha }}=100 --region=${{ env.GCP_REGION }}
